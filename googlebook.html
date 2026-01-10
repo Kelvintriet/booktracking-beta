@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Book Search</title>
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        background: #f6f7fb;
+        padding: 20px;
+      }
+
+      h1 {
+        margin-bottom: 10px;
+      }
+
+      .search-box {
+        display: flex;
+        gap: 10px;1
+        margin-bottom: 20px;
+      }
+
+      input {
+        flex: 1;
+        padding: 10px;
+        font-size: 16px;
+      }
+
+      select,
+      button {
+        padding: 10px;
+        font-size: 16px;
+        cursor: pointer;
+      }
+
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+        gap: 15px;
+      }
+
+      .card {
+        background: white;
+        border-radius: 10px;
+        padding: 10px;
+        box-shadow: 0 4px 10px rgba(0, 0, 0, 0.08);
+        text-align: center;
+      }
+
+      .card img {
+        width: 100%;
+        height: 220px;
+        object-fit: cover;
+        border-radius: 6px;
+        margin-bottom: 8px;
+        background: #ddd;
+      }
+
+      .title {
+        font-size: 14px;
+        font-weight: 600;
+      }
+
+      .author {
+        font-size: 12px;
+        color: #555;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Book Search</h1>
+
+    <div class="search-box">
+      <input id="query" placeholder="Search by title or author..." />
+      <select id="source">
+        <option value="openlibrary">Open Library (free)</option>
+        <option value="google">Google Books (needs API key)</option>
+      </select>
+      <button onclick="search()">Search</button>
+    </div>
+
+    <div id="results" class="grid"></div>
+
+    <script>
+      const GOOGLE_API_KEY = "PUT_YOUR_KEY_HERE"; // optional
+
+      async function search() {
+        const q = document.getElementById("query").value.trim();
+        const source = document.getElementById("source").value;
+        if (!q) return;
+
+        document.getElementById("results").innerHTML = "Loading...";
+
+        if (source === "openlibrary") {
+          await searchOpenLibrary(q);
+        } else {
+          await searchGoogleBooks(q);
+        }
+      }
+
+      async function searchOpenLibrary(query) {
+        const url = `https://openlibrary.org/search.json?q=${encodeURIComponent(
+          query
+        )}`;
+        const res = await fetch(url);
+        const data = await res.json();
+
+        const books = data.docs.slice(0, 20).map((b) => {
+          let cover = null;
+
+          if (b.cover_i) {
+            cover = `https://covers.openlibrary.org/b/id/${b.cover_i}-M.jpg`;
+          } else if (b.isbn && b.isbn.length > 0) {
+            cover = `https://covers.openlibrary.org/b/isbn/${b.isbn[0]}-M.jpg`;
+          }
+
+          return {
+            title: b.title,
+            author: b.author_name ? b.author_name[0] : "Unknown",
+            cover: cover,
+          };
+        });
+
+        render(books);
+      }
+
+      async function searchGoogleBooks(query) {
+        const url = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(
+          query
+        )}`;
+        const res = await fetch(url);
+        const data = await res.json();
+
+        const books = (data.items || []).slice(0, 20).map((b) => ({
+          title: b.volumeInfo.title,
+          author: b.volumeInfo.authors ? b.volumeInfo.authors[0] : "Unknown",
+          cover: b.volumeInfo.imageLinks?.thumbnail || null,
+        }));
+
+        render(books);
+      }
+
+      function render(books) {
+        const container = document.getElementById("results");
+        container.innerHTML = "";
+
+        if (books.length === 0) {
+          container.innerHTML = "No results found.";
+          return;
+        }
+
+        for (const b of books) {
+          const card = document.createElement("div");
+          card.className = "card";
+
+          const img = document.createElement("img");
+          img.src =
+            b.cover || "https://via.placeholder.com/150x220?text=No+Cover";
+
+          const title = document.createElement("div");
+          title.className = "title";
+          title.textContent = b.title;
+
+          const author = document.createElement("div");
+          author.className = "author";
+          author.textContent = b.author;
+
+          card.appendChild(img);
+          card.appendChild(title);
+          card.appendChild(author);
+          container.appendChild(card);
+        }
+      }
+    </script>
+  </body>
+</html>
