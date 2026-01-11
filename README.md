@@ -100,3 +100,4 @@ You can paste a clean HTML template into the Appwrite Console for the verificati
 npm run build
 npm run preview
 ```
+# booktracking-beta
