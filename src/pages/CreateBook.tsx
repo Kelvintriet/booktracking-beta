@@ -3,6 +3,10 @@ import { useNavigate } from '@solidjs/router'
 import { appwriteConfig, databases, ID, Permission, Role, storage } from '../lib/appwrite'
 import { useSession } from '../context/session'
 import MobileBottomNav from '../components/MobileBottomNav'
+import { extractBookInfo, transformBookCover } from '../lib/gemini'
+import { onMount, onCleanup } from 'solid-js'
+
+const captureCanvas = typeof document !== 'undefined' ? document.createElement('canvas') : null
 
 function toIsoDateOrUndefined(value: string) {
   const trimmed = value.trim()
@@ -34,7 +38,15 @@ export default function CreateBookPage() {
   const [busy, setBusy] = createSignal(false)
   const [error, setError] = createSignal<string | null>(null)
 
+  const [viewMode, setViewMode] = createSignal<'camera' | 'form'>('camera')
+  const [cameraStream, setCameraStream] = createSignal<MediaStream | null>(null)
+  let videoRef: HTMLVideoElement | undefined
+
   const onPickCover = (file: File | null) => {
+    // REVOKE PREVIOUS URL TO PREVENT MEMORY LEAK (The 3GB RAM issue)
+    const prevUrl = coverPreviewUrl()
+    if (prevUrl) URL.revokeObjectURL(prevUrl)
+
     setCoverFile(file)
     if (!file) {
       setCoverPreviewUrl(null)
@@ -42,6 +54,134 @@ export default function CreateBookPage() {
     }
     const url = URL.createObjectURL(file)
     setCoverPreviewUrl(url)
+  }
+
+  onMount(() => {
+    if (viewMode() === 'camera') {
+      void startScan()
+    }
+  })
+
+  onCleanup(() => {
+    stopScan()
+    const url = coverPreviewUrl()
+    if (url) URL.revokeObjectURL(url)
+  })
+
+  const startScan = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: 'environment',
+          frameRate: { ideal: 15, max: 20 }
+        }
+      })
+      setCameraStream(stream)
+      if (videoRef && videoRef.srcObject !== stream) {
+        videoRef.srcObject = stream
+      }
+    } catch (err) {
+      setError('Could not access camera. Please check permissions or add book manually.')
+      setViewMode('form')
+    }
+  }
+
+  const stopScan = () => {
+    const stream = cameraStream()
+    if (stream) {
+      stream.getTracks().forEach(track => track.stop())
+      setCameraStream(null)
+    }
+    if (videoRef) videoRef.srcObject = null
+  }
+
+  const captureAndProcess = async () => {
+    if (!videoRef || !captureCanvas) return
+
+    setBusy(true)
+    setError(null)
+
+    try {
+      // 1. CAPTURE & STOP CAMERA IMMEDIATELY (Reduce RAM pressure)
+      const v = videoRef
+      const canvas = captureCanvas
+      const MAX_WIDTH = 1280
+      const scale = Math.min(1, MAX_WIDTH / v.videoWidth)
+
+      canvas.width = Math.floor(v.videoWidth * scale)
+      canvas.height = Math.floor(v.videoHeight * scale)
+
+      const ctx = canvas.getContext('2d')
+      if (!ctx) throw new Error('Could not get canvas context')
+
+      ctx.drawImage(v, 0, 0, canvas.width, canvas.height)
+
+      // Stop the camera as soon as we have the frame
+      stopScan()
+
+      // 2. CONVERT TO BLOB (Lower quality = less RAM)
+      const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.75))
+      if (!blob) throw new Error('Could not capture image')
+
+      // 3. STAGGER HEAVY TASKS (One by one to avoid RAM spikes)
+
+      // A. OCR (Flash 2.5) first
+      const info = await extractBookInfo(blob)
+      if (info.title) setTitle(info.title)
+      if (info.author) setAuthor(info.author)
+
+      // B. Prep for Kie.ai: Upload to Appwrite
+      const { storageBucketId, projectId, endpoint } = appwriteConfig
+      const user = session.user()
+      const userId = user?.$id
+      if (!storageBucketId || !projectId || !endpoint || !userId) {
+        throw new Error('Appwrite config missing or not logged in')
+      }
+
+      const formData = new FormData()
+      formData.append('fileId', ID.unique())
+      formData.append('file', blob, 'temp.jpg')
+
+      const uploadRes = await fetch(`${endpoint}/storage/buckets/${storageBucketId}/files`, {
+        method: 'POST',
+        headers: { 'X-Appwrite-Project': projectId },
+        credentials: 'include',
+        body: formData,
+      })
+
+      if (!uploadRes.ok) {
+        const errJson = await uploadRes.json()
+        throw new Error(errJson.message || 'Temporary upload failed')
+      }
+
+      const tempRef = await uploadRes.json()
+      const publicUrl = `${endpoint}/storage/buckets/${storageBucketId}/files/${tempRef.$id}/view?project=${projectId}`
+
+      // C. Transformation (Kie.ai)
+      let transformedUrl: string | undefined
+      try {
+        transformedUrl = await transformBookCover(publicUrl)
+      } finally {
+        void storage.deleteFile(storageBucketId, tempRef.$id)
+      }
+
+      if (transformedUrl) {
+        const imgRes = await fetch(transformedUrl)
+        const imgBlob = await imgRes.blob()
+        const file = new File([imgBlob], 'cover.jpg', { type: 'image/jpeg' })
+        onPickCover(file)
+      } else {
+        onPickCover(new File([blob], 'cover.jpg', { type: 'image/jpeg' }))
+      }
+
+      setViewMode('form')
+    } catch (err: any) {
+      setError(err?.message || 'Failed to process cover')
+      // If we failed and were in camera mode, go back to form so they can try manually
+      setViewMode('form')
+    } finally {
+      setBusy(false)
+    }
   }
 
   const submit = async (e: Event) => {
@@ -215,170 +355,267 @@ export default function CreateBookPage() {
           </div>
         </header>
 
-        <div class="px-4 pb-24 pt-6 md:px-10 md:pb-10 md:pt-8">
-          <div class="max-w-3xl">
+        <div class="px-4 pb-24 pt-6 md:px-10 md:pb-10 md:pt-8 min-h-[calc(100vh-100px)]">
+          <div class="max-w-3xl mx-auto">
             <Show when={error()}>
               <div class="mb-6 bg-white border border-red-100 text-red-700 rounded-xl p-4 text-sm shadow-sm">
                 {error()}
               </div>
             </Show>
 
-            <form class="bg-white rounded-xl border border-gray-100 shadow-sm p-6 space-y-6" onSubmit={submit}>
-              <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
-                <div class="md:col-span-2">
-                  <label class="block text-sm font-medium text-gray-700 mb-2">Book Title</label>
-                  <input
-                    class="bg-gray-50 border border-gray-200 text-gray-900 text-sm rounded-lg focus:ring-black focus:border-black block w-full p-2.5 placeholder-gray-400"
-                    placeholder="Book Title"
-                    type="text"
-                    value={title()}
-                    onInput={(e) => setTitle(e.currentTarget.value)}
-                    required
-                  />
+            <Show
+              when={viewMode() === 'form'}
+              fallback={
+                <div class="flex flex-col gap-6">
+                  <div class="bg-black rounded-3xl overflow-hidden shadow-2xl relative aspect-[3/4] md:aspect-video border-4 border-white">
+                    <video
+                      ref={(el) => {
+                        videoRef = el
+                        if (cameraStream()) el.srcObject = cameraStream()
+                      }}
+                      autoplay
+                      playsinline
+                      class="w-full h-full object-cover"
+                    />
+
+                    {/* Scanner Overlay */}
+                    <div class="absolute inset-x-12 top-1/2 -translate-y-1/2 aspect-[2/3] border-2 border-white/40 rounded-2xl shadow-[0_0_0_1000px_rgba(0,0,0,0.6)] flex items-center justify-center">
+                      <div class="absolute inset-0 border-2 border-white rounded-2xl animate-pulse" />
+                      <div class="text-white/80 text-[10px] font-bold uppercase tracking-[0.2em] bg-black/40 backdrop-blur-md px-4 py-2 rounded-full border border-white/20">
+                        Align Book Cover
+                      </div>
+                    </div>
+
+                    {/* Controls overlay */}
+                    <div class="absolute bottom-0 inset-x-0 p-8 bg-gradient-to-t from-black/80 to-transparent flex flex-col items-center gap-6">
+                      <button
+                        onClick={captureAndProcess}
+                        disabled={busy()}
+                        class="w-20 h-20 rounded-full border-4 border-white flex items-center justify-center bg-white/20 hover:bg-white/40 active:scale-95 transition-all group disabled:opacity-50"
+                      >
+                        <div class="w-16 h-16 rounded-full bg-white group-hover:scale-105 transition-transform" />
+                      </button>
+                      <p class="text-white font-medium text-sm">Capture camera your book cover to add book fast</p>
+                    </div>
+
+                    <Show when={busy()}>
+                      <div class="absolute inset-0 z-20 bg-black/70 backdrop-blur-xl flex flex-col items-center justify-center text-white gap-6">
+                        <div class="relative w-20 h-20">
+                          <div class="absolute inset-0 border-4 border-white/20 rounded-full" />
+                          <div class="absolute inset-0 border-4 border-t-white rounded-full animate-spin" />
+                          <span class="material-symbols-outlined absolute inset-0 flex items-center justify-center text-3xl">auto_fix_high</span>
+                        </div>
+                        <div class="text-center space-y-2">
+                          <p class="text-xl font-bold tracking-tight animate-pulse">Nano Banana is thinking...</p>
+                          <p class="text-white/60 text-sm">Flash 2.5 is extracting text & Nano is flattening cover</p>
+                        </div>
+                      </div>
+                    </Show>
+                  </div>
+
+                  <div class="text-center">
+                    <button
+                      onClick={() => {
+                        stopScan()
+                        setViewMode('form')
+                      }}
+                      class="text-gray-500 hover:text-black font-medium text-sm underline underline-offset-4"
+                    >
+                      Not have? Add book manually
+                    </button>
+                  </div>
                 </div>
-                <div>
-                  <label class="block text-sm font-medium text-gray-700 mb-2">Status</label>
-                  <select
-                    class="bg-gray-50 border border-gray-200 text-gray-900 text-sm rounded-lg focus:ring-black focus:border-black block w-full p-2.5"
-                    value={status()}
-                    onChange={(e) => setStatus(e.currentTarget.value as any)}
-                  >
-                    <option value="to-read">To read</option>
-                    <option value="reading">Reading</option>
-                    <option value="done">Finished</option>
-                  </select>
-                </div>
+              }
+            >
+              <div class="mb-4">
+                <button
+                  onClick={() => {
+                    setViewMode('camera')
+                    void startScan()
+                  }}
+                  class="text-sm font-semibold flex items-center gap-2 text-gray-500 hover:text-black"
+                >
+                  <span class="material-symbols-outlined text-[18px]">arrow_back</span>
+                  Back to Scanner
+                </button>
               </div>
 
-              <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
-                <div>
-                  <label class="block text-sm font-medium text-gray-700 mb-2">Author</label>
-                  <input
-                    class="bg-gray-50 border border-gray-200 text-gray-900 text-sm rounded-lg focus:ring-black focus:border-black block w-full p-2.5 placeholder-gray-400"
-                    placeholder="Author"
-                    type="text"
-                    value={author()}
-                    onInput={(e) => setAuthor(e.currentTarget.value)}
-                  />
-                </div>
-                <div>
-                  <label class="block text-sm font-medium text-gray-700 mb-2">Cover (Upload)</label>
-                  <input
-                    class="block w-full text-sm text-gray-700 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-medium file:bg-gray-100 file:text-gray-900 hover:file:bg-gray-200"
-                    type="file"
-                    accept="image/*"
-                    onChange={(e) => {
-                      const file = e.currentTarget.files?.[0] ?? null
-                      onPickCover(file)
-                    }}
-                  />
-                  <Show when={coverPreviewUrl()}>
-                    <div class="mt-3 flex items-center gap-4">
+              <form class="bg-white rounded-2xl border border-gray-100 shadow-xl p-8 space-y-8" onSubmit={submit}>
+                <div class="flex items-center gap-6 pb-6 border-b border-gray-50">
+                  <div class="relative group">
+                    <Show
+                      when={coverPreviewUrl()}
+                      fallback={
+                        <div class="w-24 h-32 bg-gray-100 rounded-lg flex items-center justify-center border-2 border-dashed border-gray-200">
+                          <span class="material-symbols-outlined text-gray-400">image</span>
+                        </div>
+                      }
+                    >
                       <img
                         alt="Cover Preview"
-                        class="h-24 w-16 object-cover rounded shadow-sm border border-gray-200"
+                        class="w-24 h-32 object-cover rounded-lg shadow-lg"
                         src={coverPreviewUrl() ?? ''}
                       />
-                    </div>
-                  </Show>
-                </div>
-              </div>
-
-              <details class="bg-gray-50 border border-gray-200 rounded-xl p-4">
-                <summary class="cursor-pointer text-sm font-semibold text-gray-900">Optional details</summary>
-                <div class="mt-4 grid grid-cols-1 md:grid-cols-2 gap-6">
+                    </Show>
+                    <label class="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity rounded-lg flex items-center justify-center cursor-pointer">
+                      <span class="text-white text-[10px] font-bold uppercase tracking-wider">Change</span>
+                      <input
+                        class="hidden"
+                        type="file"
+                        accept="image/*"
+                        onChange={(e) => {
+                          const file = e.currentTarget.files?.[0] ?? null
+                          onPickCover(file)
+                        }}
+                      />
+                    </label>
+                  </div>
                   <div>
-                    <label class="block text-sm font-medium text-gray-700 mb-2">Genre / Type</label>
+                    <h3 class="text-lg font-bold text-gray-900 leading-tight">Review & Edit</h3>
+                    <p class="text-sm text-gray-500">Fine-tune the information before adding.</p>
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-8">
+                  <div class="md:col-span-2 space-y-6">
+                    <div>
+                      <label class="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">Book Title</label>
+                      <input
+                        class="bg-gray-50 border-0 text-gray-900 text-lg font-semibold rounded-xl focus:ring-2 focus:ring-black block w-full p-4 placeholder-gray-300"
+                        placeholder="e.g. The Great Gatsby"
+                        type="text"
+                        value={title()}
+                        onInput={(e) => setTitle(e.currentTarget.value)}
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label class="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">Author</label>
+                      <input
+                        class="bg-gray-50 border-0 text-gray-900 text-sm font-medium rounded-xl focus:ring-2 focus:ring-black block w-full p-4 placeholder-gray-300"
+                        placeholder="e.g. F. Scott Fitzgerald"
+                        type="text"
+                        value={author()}
+                        onInput={(e) => setAuthor(e.currentTarget.value)}
+                      />
+                    </div>
+                  </div>
+                  <div class="space-y-6">
+                    <div>
+                      <label class="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">Status</label>
+                      <select
+                        class="bg-gray-50 border-0 text-gray-900 text-sm font-medium rounded-xl focus:ring-2 focus:ring-black block w-full p-4"
+                        value={status()}
+                        onChange={(e) => setStatus(e.currentTarget.value as any)}
+                      >
+                        <option value="to-read">To read</option>
+                        <option value="reading">Reading</option>
+                        <option value="done">Finished</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-8">
+                  <div>
+                    <label class="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">Genre / Type</label>
                     <input
-                      class="bg-white border border-gray-200 text-gray-900 text-sm rounded-lg focus:ring-black focus:border-black block w-full p-2.5"
+                      class="bg-gray-50 border-0 text-gray-900 text-sm rounded-xl focus:ring-2 focus:ring-black block w-full p-4"
                       type="text"
-                      placeholder="History, Business, Fiction…"
+                      placeholder="History, Fiction…"
                       value={genre()}
                       onInput={(e) => setGenre(e.currentTarget.value)}
                     />
                   </div>
                   <div>
-                    <label class="block text-sm font-medium text-gray-700 mb-2">Date published</label>
+                    <label class="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">ISBN</label>
                     <input
-                      class="bg-white border border-gray-200 text-gray-900 text-sm rounded-lg focus:ring-black focus:border-black block w-full p-2.5"
-                      type="date"
-                      value={publishedDate()}
-                      onInput={(e) => setPublishedDate(e.currentTarget.value)}
-                    />
-                  </div>
-                  <div>
-                    <label class="block text-sm font-medium text-gray-700 mb-2">ISBN</label>
-                    <input
-                      class="bg-white border border-gray-200 text-gray-900 text-sm rounded-lg focus:ring-black focus:border-black block w-full p-2.5"
+                      class="bg-gray-50 border-0 text-gray-900 text-sm rounded-xl focus:ring-2 focus:ring-black block w-full p-4"
                       type="text"
-                      placeholder="ISBN"
+                      placeholder="Optional"
                       value={isbn()}
                       onInput={(e) => setIsbn(e.currentTarget.value)}
                     />
                   </div>
-                  <div>
-                    <label class="block text-sm font-medium text-gray-700 mb-2">Date bought</label>
-                    <input
-                      class="bg-white border border-gray-200 text-gray-900 text-sm rounded-lg focus:ring-black focus:border-black block w-full p-2.5"
-                      type="date"
-                      value={boughtDate()}
-                      onInput={(e) => setBoughtDate(e.currentTarget.value)}
-                    />
-                  </div>
-                  <div>
-                    <label class="block text-sm font-medium text-gray-700 mb-2">Language</label>
-                    <input
-                      class="bg-white border border-gray-200 text-gray-900 text-sm rounded-lg focus:ring-black focus:border-black block w-full p-2.5"
-                      type="text"
-                      placeholder="e.g. English"
-                      value={language()}
-                      onInput={(e) => setLanguage(e.currentTarget.value)}
-                    />
-                  </div>
-                  <div>
-                    <label class="block text-sm font-medium text-gray-700 mb-2">Total pages</label>
-                    <input
-                      class="bg-white border border-gray-200 text-gray-900 text-sm rounded-lg focus:ring-black focus:border-black block w-full p-2.5"
-                      inputmode="numeric"
-                      type="text"
-                      placeholder="Total pages"
-                      value={totalPages()}
-                      onInput={(e) => setTotalPages(e.currentTarget.value)}
-                    />
-                    <p class="text-xs text-gray-500 mt-1">If not provided, it shows "-" everywhere.</p>
-                  </div>
-                  <div>
-                    <label class="block text-sm font-medium text-gray-700 mb-2">Start page (no prologue)</label>
-                    <input
-                      class="bg-white border border-gray-200 text-gray-900 text-sm rounded-lg focus:ring-black focus:border-black block w-full p-2.5"
-                      inputmode="numeric"
-                      type="text"
-                      placeholder="Start page"
-                      value={startPage()}
-                      onInput={(e) => setStartPage(e.currentTarget.value)}
-                    />
-                  </div>
                 </div>
-              </details>
 
-              <div class="flex items-center justify-end gap-3">
-                <button
-                  class="px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-200 rounded-lg hover:bg-gray-50"
-                  type="button"
-                  onClick={() => navigate('/bookshelf')}
-                >
-                  Cancel
-                </button>
-                <button
-                  class="bg-black hover:bg-gray-800 text-white font-medium rounded-lg text-sm px-6 py-2.5 flex items-center gap-2 disabled:opacity-60"
-                  type="submit"
-                  disabled={busy()}
-                >
-                  <span class="material-symbols-outlined text-[18px]">add</span>
-                  <span>{busy() ? 'Creating…' : 'Create Book'}</span>
-                </button>
-              </div>
-            </form>
+                <details class="group bg-gray-50 rounded-2xl p-2 transition-all">
+                  <summary class="cursor-pointer p-4 text-xs font-bold text-gray-400 uppercase tracking-[0.2em] flex items-center justify-between list-none">
+                    <span>Additional details</span>
+                    <span class="material-symbols-outlined transition-transform group-open:rotate-180">expand_more</span>
+                  </summary>
+                  <div class="p-4 grid grid-cols-1 md:grid-cols-2 gap-8 border-t border-gray-100 mt-2">
+                    <div>
+                      <label class="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">Date published</label>
+                      <input
+                        class="bg-white border-0 text-gray-900 text-sm rounded-xl focus:ring-2 focus:ring-black block w-full p-4"
+                        type="date"
+                        value={publishedDate()}
+                        onInput={(e) => setPublishedDate(e.currentTarget.value)}
+                      />
+                    </div>
+                    <div>
+                      <label class="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">Date bought</label>
+                      <input
+                        class="bg-white border-0 text-gray-900 text-sm rounded-xl focus:ring-2 focus:ring-black block w-full p-4"
+                        type="date"
+                        value={boughtDate()}
+                        onInput={(e) => setBoughtDate(e.currentTarget.value)}
+                      />
+                    </div>
+                    <div>
+                      <label class="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">Language</label>
+                      <input
+                        class="bg-white border-0 text-gray-900 text-sm rounded-xl focus:ring-2 focus:ring-black block w-full p-4"
+                        type="text"
+                        placeholder="e.g. English"
+                        value={language()}
+                        onInput={(e) => setLanguage(e.currentTarget.value)}
+                      />
+                    </div>
+                    <div>
+                      <label class="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">Total pages</label>
+                      <input
+                        class="bg-white border-0 text-gray-900 text-sm rounded-xl focus:ring-2 focus:ring-black block w-full p-4"
+                        inputmode="numeric"
+                        type="text"
+                        value={totalPages()}
+                        onInput={(e) => setTotalPages(e.currentTarget.value)}
+                      />
+                    </div>
+                    <div>
+                      <label class="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">Start page (no prologue)</label>
+                      <input
+                        class="bg-white border-0 text-gray-900 text-sm rounded-xl focus:ring-2 focus:ring-black block w-full p-4"
+                        inputmode="numeric"
+                        type="text"
+                        placeholder="Start page"
+                        value={startPage()}
+                        onInput={(e) => setStartPage(e.currentTarget.value)}
+                      />
+                    </div>
+                  </div>
+                </details>
+
+                <div class="flex items-center justify-end gap-4 pt-6">
+                  <button
+                    class="px-6 py-3 text-sm font-bold text-gray-500 hover:text-black transition-colors"
+                    type="button"
+                    onClick={() => navigate('/bookshelf')}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    class="bg-black hover:bg-gray-800 text-white font-bold rounded-xl text-sm px-8 py-4 flex items-center gap-3 shadow-lg shadow-black/20 transition-all active:scale-95 disabled:opacity-60"
+                    type="submit"
+                    disabled={busy()}
+                  >
+                    <span class="material-symbols-outlined text-[20px]">check_circle</span>
+                    <span>{busy() ? 'Finishing…' : 'Finish Adding'}</span>
+                  </button>
+                </div>
+              </form>
+            </Show>
           </div>
         </div>
       </main>

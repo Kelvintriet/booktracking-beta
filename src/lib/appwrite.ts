@@ -12,6 +12,8 @@ export const appwriteConfig = {
   wordsCollectionId: import.meta.env
     .VITE_APPWRITE_COLLECTION_WORDS_ID as string | undefined,
   storageBucketId: import.meta.env.VITE_APPWRITE_STORAGE_BUCKET_ID as string | undefined,
+  endpoint: endpoint,
+  projectId: projectId,
 }
 
 if (!endpoint || !projectId) {
